@@ -1,0 +1,157 @@
+# volumes/docker-volumes.yml
+# Dedicated storage manifest for the Financial Report Generation Application.
+# Owned by: DevOps. Consumed by: root docker-compose.yml via `include:`.
+# Requires Docker Compose CLI >= v2.24.0 (include: with path list).
+#
+# This file declares the ENTIRE top-level `volumes:` topology. No service,
+# network or secret belongs here. Every named volume key mounted anywhere in
+# the stack MUST be declared here; `docker compose config` is the gate.
+#
+# Naming policy: `name:` values are stable public identifiers. Never rename to
+# "fix" a problem -- renaming orphans the existing dataset. Evolve via comment.
+#
+# Encryption at rest: the `local` driver provides NO volume encryption. AES-256 at
+# rest (spec 5.4) is delegated to the host storage layer (LUKS / cloud KMS on the
+# Docker data-root). Operator MUST verify block-device encryption before first up.
+# tmpfs volumes (app-logs, export-temp-storage-*) are host-RAM: the host physical
+# location determines data residency (spec 5.4) -- host must reside in the
+# jurisdictionally required region; tmpfs content never leaves the machine.
+# Volume-layer tamper evidence: integrity is enforced in-database (hash-chained
+# audit_outbox, PostgreSQL page checksums), not on the volume. Host-root is outside
+# the container threat model; detect tampering via WAL-verify checksums on failover.
+#
+# Size-budget policy (consistent with docker-compose.yml json-file logging:
+# max-size 50m x max-file 5 per container):
+#   app-logs ...................... 512 MiB hard cap (tmpfs, host-RAM backed)
+#   export-temp-storage-* ......... 512 MiB hard cap each (matches spec 7.3
+#                                   "memory cap per worker = 512 MB")
+#   postgres-data / redis-data .... UNCAPPED BY DESIGN -- they carry the
+#                                   7-year report/audit retention obligation
+#                                   (RPO <= 4h / RTO <= 2h). Growth is handled
+#                                   by alerting + tablespace/retention jobs,
+#                                   never by a mount-level quota that would
+#                                   turn disk pressure into write errors on the
+#                                   append-only audit trail.
+
+volumes:
+
+  # Module B primary + read-replica source. Holds reports / report_sections /
+  # report_rows / report_templates / audit_logs / audit_outbox / users / roles /
+  # permissions / data_restrictions / fiscal_calendars / report_artifacts /
+  # generation_jobs / idempotency_keys / app_configuration / notifications.
+  # Authoritative, durable, backed up (streaming replication + WAL/PITR).
+  postgres-data:
+    name: financial_reports_postgres_data
+    driver: local
+    labels:
+      com.financial-reports.tier: "transactional"
+      com.financial-reports.backed-up: "true"
+      com.financial-reports.retention-years: "7"
+      com.financial-reports.encryption-required: "true"
+      com.financial-reports.cost-track: "finrep-storage"
+
+  # Redis: distributed cache, token-bucket rate-limit counters, async job queue
+  # (Redis Streams), idempotency replay fast-path. Durable (AOF everysec) so a
+  # restart does not lose queued jobs; eviction is volatile-lru, so only TTL'd
+  # keys are ever evicted -- never stream entries. Uncapped size; see header.
+  redis-data:
+    name: financial_reports_redis_data
+    driver: local
+    labels:
+      com.financial-reports.tier: "queue-and-cache"
+      com.financial-reports.backed-up: "false"
+      com.financial-reports.encryption-required: "true"
+      com.financial-reports.cost-track: "finrep-storage"
+
+  # Bounded in-container log / crash-dump scratch, SHARED across backend, worker
+  # and scheduler so one host directory holds all three log shards and an IT-support
+  # ticket referencing a report id or correlation id can be grepped in one place
+  # (spec 4.5 triage workflow).
+  #
+  # Driver: local tmpfs -> the size constraint is HARD-enforced (512 MiB), which
+  # is the point: a runaway loop cannot fill the host disk. Consistent with the
+  # per-container stdout budget (50m x 5) declared in docker-compose.yml.
+  #
+  # Ephemerality is intentional and non-losing: the durable log path is
+  # stdout -> log pipeline (spec 8.1, JSON structlog), and the durable,
+  # 7-year, tamper-evident record is the DB audit trail in postgres-data.
+  # This volume is scratch, not a system of record.
+  #
+  # mode=1777 (world-writable + sticky, like /tmp): the tmpfs superblock is
+  # root-owned and the app containers run as a non-root uid, so the mount must be
+  # writable by that uid without chown-at-startup; the sticky bit stops
+  # cross-service clobber of other services' log shards. Contents are
+  # PII/financial-redacted at source (spec 8.1) and live in host RAM only.
+  # noexec,nosuid,nodev: a compromised writer must not be able to plant and
+  # execute an ELF on the scratch mount; mount hardening is defense-in-depth
+  # alongside the sticky bit.
+  app-logs:
+    name: financial_reports_app_logs
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=536870912,mode=1777,noexec,nosuid,nodev"
+    labels:
+      com.financial-reports.tier: "log-scratch"
+      com.financial-reports.backed-up: "false"
+      com.financial-reports.size-bytes: "536870912"
+      com.financial-reports.cost-track: "finrep-storage"
+
+  # Export/serialization scratch, ONE VOLUME PER BULKHEAD (spec 3.4 fault
+  # isolation: sync generation pool, async worker pool, scheduler/packager).
+  # Separate volumes mean a PDF or 100k-row CSV burst that saturates scratch
+  # capacity cannot starve the other pools -- the isolation is on disk, not
+  # only in code. tmpfs + 512 MiB cap == spec 7.3 per-worker memory cap.
+  # mode=1770: single-service mount, no cross-writer, no sticky bit needed.
+  # noexec,nosuid,nodev applies identically -- scratch holds data, never code.
+  export-temp-storage-backend:
+    name: financial_reports_export_temp_backend
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=536870912,mode=1770,noexec,nosuid,nodev"
+    labels:
+      com.financial-reports.tier: "export-scratch"
+      com.financial-reports.bulkhead: "api-sync"
+      com.financial-reports.backed-up: "false"
+      com.financial-reports.size-bytes: "536870912"
+      com.financial-reports.cost-track: "finrep-storage"
+
+  export-temp-storage-worker:
+    name: financial_reports_export_temp_worker
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=536870912,mode=1770,noexec,nosuid,nodev"
+    labels:
+      com.financial-reports.tier: "export-scratch"
+      com.financial-reports.bulkhead: "async-worker"
+      com.financial-reports.backed-up: "false"
+      com.financial-reports.size-bytes: "536870912"
+      com.financial-reports.cost-track: "finrep-storage"
+
+  export-temp-storage-scheduler:
+    name: financial_reports_export_temp_scheduler
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=536870912,mode=1770,noexec,nosuid,nodev"
+    labels:
+      com.financial-reports.tier: "export-scratch"
+      com.financial-reports.bulkhead: "template-scheduler"
+      com.financial-reports.backed-up: "false"
+      com.financial-reports.size-bytes: "536870912"
+      com.financial-reports.cost-track: "finrep-storage"
+
+# NOT declared, deliberately:
+#   frontend-dist -- no service mounts it. frontend/Dockerfile is a multi-stage
+#     build that bakes the Vite output into the nginx runtime stage; mounting any
+#     volume over the document root would shadow the baked assets and serve an
+#     empty SPA. The previous ./frontend/dist host bind is retired. The frontend
+#     container's only writable runtime paths are served by a tmpfs mount in the
+#     root file (/tmp for the unprivileged nginx cache/pid), so it needs no entry
+#     here. Declaring an unmounted volume would be dead configuration.
