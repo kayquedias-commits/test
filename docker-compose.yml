@@ -1,0 +1,395 @@
+# docker-compose.yml -- root orchestration for the Financial Report Generation
+# Application (spec 11: "Containerized, orchestratable workloads").
+# Requires Docker Compose CLI >= v2.24.0 (include: with path list).
+#
+# Layout contract:
+#   volumes/docker-volumes.yml  -> owns the ENTIRE top-level `volumes:` block
+#   secrets/compose-secrets.yml -> owns the ENTIRE top-level `secrets:` block
+#   this file                   -> services + networks ONLY
+# Invariant A: every named volume mounted below is declared in the included
+#   fragment. Invariant B: no credential literal appears in any environment:
+#   block -- env_file/`${VAR:?}`/secrets only. Invariant C: stop_signal SIGTERM
+#   + stop_grace_period 30s on every app service. Invariant D: no named volume
+#   is also bound to a host path. Gate: `docker compose config --quiet`.
+
+name: financial-report-generation
+
+include:
+  - path: volumes/docker-volumes.yml
+  - path: secrets/compose-secrets.yml
+
+# ---------------------------------------------------------------------------
+# Shared fragments (extension fields are ignored by the Compose model itself)
+# ---------------------------------------------------------------------------
+x-defaults: &defaults
+  restart: unless-stopped
+  # Graceful shutdown contract (spec 11 "drain in-flight within 30 s", spec 7
+  # session-timeout "no partial artifact"): SIGTERM -> uvicorn/APScheduler /
+  # worker loop flush + cancel tokens; 30 s before SIGKILL.
+  stop_signal: SIGTERM
+  stop_grace_period: 30s
+  init: true                 # PID-1 signal forwarding + zombie reaping
+  networks: [app]
+  # Bounded stdout budget, mirrored in the size cap of the app-logs volume
+  # declared in volumes/docker-volumes.yml (retention-limit consistency).
+  logging: &json-logging
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "5"
+
+x-hardening: &hardening
+  # Non-root, least privilege: no privilege escalation, no capabilities, no
+  # new pids beyond a sane worker pool. (Deliberately NOT applied to the
+  # vendor postgres/redis images, which chown their data dir on start.)
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  pids_limit: 512
+
+# Deployment configuration only (spec 5.5 / 9): every value here is a NON-SECRET
+# knob. Credential-bearing keys are interpolated from .env with :? guards, never
+# literalized. Defaults below mirror backend/.env.example.
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-production}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  SERVICE_NAME: ${SERVICE_NAME:-financial-report-backend}
+  DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required (secret -- set it in .env)}
+  DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-20}
+  DATABASE_MAX_OVERFLOW: ${DATABASE_MAX_OVERFLOW:-10}
+  DATABASE_POOL_RECYCLE_SECONDS: ${DATABASE_POOL_RECYCLE_SECONDS:-3600}
+  DATABASE_POOL_TIMEOUT_SECONDS: ${DATABASE_POOL_TIMEOUT_SECONDS:-5}
+  DATABASE_READ_REPLICA_URL: ${DATABASE_READ_REPLICA_URL:-}
+  DATABASE_REPLICA_LAG_FALLBACK_MS: ${DATABASE_REPLICA_LAG_FALLBACK_MS:-500}
+  REDIS_URL: ${REDIS_URL:?REDIS_URL is required (secret -- set it in .env)}
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required (secret -- set it in .env)}
+  JWT_SIGNING_KEY: ${JWT_SIGNING_KEY:?JWT_SIGNING_KEY is required (secret -- set it in .env)}
+  OIDC_ISSUER: ${OIDC_ISSUER:-}
+  OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-financial-reports-api}
+  JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:-900}
+  JWT_REFRESH_TTL_SECONDS: ${JWT_REFRESH_TTL_SECONDS:-28800}
+  DATA_SOURCE_MODE: ${DATA_SOURCE_MODE:-mock}
+  GL_SOURCE_BASE_URL: ${GL_SOURCE_BASE_URL:-}
+  PDF_ADAPTER: ${PDF_ADAPTER:-mock}
+  PDF_SERVICE_URL: ${PDF_SERVICE_URL:-}
+  PDF_SERVICE_API_KEY: ${PDF_SERVICE_API_KEY:-}
+  SMTP_URL: ${SMTP_URL:-}
+  RATE_LIMIT_TOKEN_PER_MIN: ${RATE_LIMIT_TOKEN_PER_MIN:-5}
+  RATE_LIMIT_GENERATE_PER_MIN: ${RATE_LIMIT_GENERATE_PER_MIN:-30}
+  RATE_LIMIT_READ_PER_MIN: ${RATE_LIMIT_READ_PER_MIN:-200}
+  MAX_DATE_RANGE_YEARS: ${MAX_DATE_RANGE_YEARS:-5}
+  DEFAULT_CURRENCY_PRECISION: ${DEFAULT_CURRENCY_PRECISION:-2}
+  DEFAULT_RATE_PRECISION: ${DEFAULT_RATE_PRECISION:-4}
+  AUDIT_OUTBOX_FLUSH_SECONDS: ${AUDIT_OUTBOX_FLUSH_SECONDS:-5}
+  # Resolved open conflict: outbox by default, synchronous for strict mandates.
+  AUDIT_SYNC_FLUSH_MODE: ${AUDIT_SYNC_FLUSH_MODE:-outbox}
+  ARTIFACT_RETENTION_YEARS: ${ARTIFACT_RETENTION_YEARS:-7}
+  CLOSE_WINDOW_PEAK_SCALE_FACTOR: ${CLOSE_WINDOW_PEAK_SCALE_FACTOR:-3}
+  MAX_EXPORT_WORKER_MEMORY_MB: ${MAX_EXPORT_WORKER_MEMORY_MB:-512}
+  EXPORT_SCRATCH_DIR: /var/tmp/export-scratch
+  LOG_DIR: /app/logs
+  METRICS_PORT: "8001"
+
+# SECURITY: vendor tags below are mutable; a production deployment must resolve
+# them to sha256 digests (done in the out-of-scope CI pipeline, never hand-set).
+
+services:
+
+  # ---------------- Transactional data tier (Module B) ----------------
+  postgres:
+    image: postgres:16-alpine
+    <<: *defaults
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-financial_reports}
+      POSTGRES_USER: ${POSTGRES_USER:-financial_reports}
+      # Credential via interpolation only -- no literal in VCS (spec 5.5).
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (secret)}
+      # Snapshot isolation + replica/DR headroom (spec 3.3, 11 streaming repl).
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    # wal_level=replica + slots: standby/PITR path for RPO <= 4h / RTO <= 2h.
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_replication_slots=4
+      - -c
+      - wal_keep_size=512MB
+      - -c
+      - max_connections=120
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - log_min_duration_statement=1000
+    volumes:
+      # Declared in volumes/docker-volumes.yml as financial_reports_postgres_data
+      - postgres-data:/var/lib/postgresql/data
+    expose: ["5432"]
+    # Deliberately NOT published: the DB is reachable only on the `app` network.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+    labels:
+      com.financial-reports.component: "database"
+
+  # ---------------- Cache / queue / rate-limit tier ----------------
+  redis:
+    image: redis:7.4-alpine
+    <<: *defaults
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required (secret)}
+    # requirepass: no unauthenticated cache/queue access even on the app network.
+    # maxmemory + volatile-lru: only TTL'd keys (cache entries, rate-limit
+    # buckets) can be evicted -- never Redis Streams job entries, so async
+    # generation and the idempotency fast-path never lose work to eviction.
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-512mb}
+      - --maxmemory-policy
+      - volatile-lru
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - "900 1"
+    volumes:
+      - redis-data:/data
+    expose: ["6379"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768m
+    labels:
+      com.financial-reports.component: "cache-queue"
+
+  # ---------------- One-shot schema migration (spec 3.3) ----------------
+  # Forward-only, versioned migrations; never manual DDL. Gates every app
+  # replica via service_completed_successfully so replicas never race the schema.
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: financial-report-backend:${IMAGE_TAG:-local}
+    restart: "no"
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    init: true
+    networks: [app]
+    logging: *json-logging
+    env_file: [.env]
+    environment:
+      <<: *app-env
+      SERVICE_ROLE: migrate
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    labels:
+      com.financial-reports.component: "migration"
+
+  # ---------------- Module C API tier (horizontally scalable) ----------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: financial-report-backend:${IMAGE_TAG:-local}
+    <<: [*defaults, *hardening]
+    env_file: [.env]
+    environment:
+      <<: *app-env
+      SERVICE_ROLE: api
+      API_HOST: 0.0.0.0
+      API_PORT: "8000"
+      GENERATION_WORKER_ENABLED: "false"
+      SCHEDULER_ENABLED: "false"
+      # Single flusher owner: API lifespan owns the audit-outbox flusher
+      # (backend/app/main.py); worker/scheduler keep it off to avoid competing
+      # consumers double-flushing the chain.
+      AUDIT_OUTBOX_FLUSH_ENABLED: "true"
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - ${UVICORN_WORKERS:-2}
+    expose:
+      - "8000"   # app-network only; reached via the frontend nginx /api proxy
+      - "8001"   # Prometheus /metrics -- non-public port, never published
+    # No `ports:` on purpose: publishing 8000 would bypass the same-origin
+    # posture (spec 5.5/6.10) and expose /metrics. Debug with `compose exec`.
+    volumes:
+      - app-logs:/app/logs
+      - export-temp-storage-backend:/var/tmp/export-scratch
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import sys,urllib.request;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4).status==200 else 1)"
+      interval: 15s
+      timeout: 6s
+      retries: 3
+      start_period: 25s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+    labels:
+      com.financial-reports.component: "api"
+
+  # ---------------- Module A scale-out worker + async jobs ----------------
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: financial-report-backend:${IMAGE_TAG:-local}
+    <<: [*defaults, *hardening]
+    env_file: [.env]
+    environment:
+      <<: *app-env
+      SERVICE_ROLE: worker
+      GENERATION_WORKER_ENABLED: "true"
+      GENERATION_WORKER_POOL_SIZE: ${GENERATION_WORKER_POOL_SIZE:-10}
+      GENERATION_QUEUE_SCALE_UP_DEPTH: ${GENERATION_QUEUE_SCALE_UP_DEPTH:-50}
+      GENERATION_QUEUE_SCALE_DOWN_DEPTH: ${GENERATION_QUEUE_SCALE_DOWN_DEPTH:-10}
+      API_HOST: ""
+      SCHEDULER_ENABLED: "false"
+      AUDIT_OUTBOX_FLUSH_ENABLED: "false"
+    command: ["python", "-m", "app.workers.runner"]
+    # No published ports: no ingress; liveness is process-level + restart policy.
+    volumes:
+      - app-logs:/app/logs
+      - export-temp-storage-worker:/var/tmp/export-scratch
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      replicas: ${WORKER_REPLICAS:-2}
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1g
+    labels:
+      com.financial-reports.component: "generation-worker"
+
+  # ---------------- Cron-equivalent template scheduler ----------------
+  scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: financial-report-backend:${IMAGE_TAG:-local}
+    <<: [*defaults, *hardening]
+    env_file: [.env]
+    environment:
+      <<: *app-env
+      SERVICE_ROLE: scheduler
+      GENERATION_WORKER_ENABLED: "false"
+      SCHEDULER_ENABLED: "true"
+      # Single-instance lease so exactly one replica fires a template trigger;
+      # idempotency key = template id + execution window keeps retries safe.
+      SCHEDULER_LEASE_ENABLED: "true"
+      AUDIT_OUTBOX_FLUSH_ENABLED: "false"
+    command: ["python", "-m", "app.workers.runner"]
+    volumes:
+      - app-logs:/app/logs
+      - export-temp-storage-scheduler:/var/tmp/export-scratch
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512m
+    labels:
+      com.financial-reports.component: "template-scheduler"
+
+  # ---------------- SPA + same-origin /api reverse proxy ----------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: financial-report-frontend:${IMAGE_TAG:-local}
+    <<: [*defaults, *hardening]
+    environment:
+      # nginx envsubst-only knobs; no secrets, no financial data.
+      BACKEND_UPSTREAM: backend:8000
+      NGINX_WORKER_PROCESSES: "auto"
+    # Baked-in dist: NO volume over the document root (would shadow assets).
+    # Writable runtime paths (unprivileged nginx cache/pid) are tmpfs, which
+    # needs no declaration in volumes/docker-volumes.yml.
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    ports:
+      # Single published port = the application's only entrypoint.
+      - "${FRONTEND_PUBLISH_HOST:-127.0.0.1}:${FRONTEND_PUBLISH_PORT:-3000}:8080"
+    healthcheck:
+      # Serves the SPA document via the fallback route -> 200 without assuming a
+      # dedicated /healthz route exists in frontend/nginx.conf.
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      backend:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256m
+    labels:
+      com.financial-reports.component: "frontend"
+
+networks:
+  # One explicit user-defined bridge: service DNS (backend:8000, postgres:5432),
+  # and container-to-host network isolation. Kept non-internal because the
+  # backend must reach [External] IdP / PDF / SMTP / GL endpoints.
+  app:
+    name: financial_reports_app
+    driver: bridge
+    attachable: false
+    labels:
+      com.financial-reports.tier: "app-network"

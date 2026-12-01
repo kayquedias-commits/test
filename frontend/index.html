@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="referrer" content="same-origin">
+    <meta name="application-name" content="Financial Reports">
+    <meta name="description" content="Generate, review, and export financial reports.">
+    <title>Financial Reports</title>
+    <!-- API origin stays same-origin: the Vite dev proxy and prod nginx resolve
+         /api against this host. If VITE_API_BASE_URL ever points at another host,
+         replace href with that single concrete first-party origin — never a
+         wildcard — and list it in the CSP connect-src. -->
+    <link rel="preconnect" href="/" crossorigin>
+    <link rel="preload" as="style" href="/src/styles/global.css">
+  </head>
+  <body>
+    <!-- CONTRACT: href must match <main id="main-content" tabIndex={-1}> in AppShell;
+         the hide/reveal pattern (clip via transform+opacity, never display:none)
+         lives in .skip-link in global.css. -->
+    <a class="skip-link" href="#main-content">Skip to main content</a>
+    <div id="root">
+      <!-- Reserves the mounted layout height (.app-grid min-height: 100vh) so the
+           createRoot swap contributes zero CLS. Inline min-height is a stand-in
+           until .boot-skeleton rules land in global.css. Static, no text nodes. -->
+      <div class="boot-skeleton" aria-hidden="true" style="min-height: 100vh"></div>
+      <noscript>
+        <p>This application requires JavaScript. Please enable JavaScript and reload.</p>
+      </noscript>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

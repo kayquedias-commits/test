@@ -1,0 +1,122 @@
+/* Design tokens — single source of truth for the style layer.
+   Imported first by global.css; components consume ONLY via var().
+   Keep this file free of external references and webfont declarations:
+   the system-font stack keeps CSP style-src 'self' satisfied and protects
+   FCP <= 1.8s. If a brand font is ever mandated, it must enter through this
+   file with font-display: swap and a metric-compatible fallback.
+
+   Breakpoints (media queries live in global.css / components — custom
+   properties cannot drive conditional media rules):
+     mobile:  < 768px        single column, filter accordion, card-rows
+     tablet:  768-1024px     sidebar + canvas, table h-scroll, sticky first column
+     desktop: > 1024px       three regions: nav rail | report canvas | annotation aside
+     container cap: var(--content-max-width) = 1280px
+
+   Reduced-motion preference: when matched, components must override all
+   --transition-* usage to `none`. Tokens stay defined; the override is
+   behavioral at the component level (WCAG 2.3.3; feedback remains, per
+   Doherty's Law). */
+:root {
+  /* Spacing — 4px grid (no 20px/40px rungs by design; step to 16 or 24) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-20: 80px;
+
+  /* Typography */
+  --font-sans: system-ui, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Mono', 'SF Mono', Consolas, monospace; /* mandatory for numeric <td>/<th>; pair with font-variant-numeric: tabular-nums; never for body prose */
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-base: 16px;
+  --text-lg: 18px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 30px;
+  --text-4xl: 36px;
+  --font-normal: 400;
+  --font-medium: 500;
+  --font-semibold: 600;
+  --font-bold: 700;
+  --leading-tight: 1.25;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.75;
+
+  /* Palette — neutrals + single accent + semantic variants.
+     Contrast ratios vs --color-surface (#FFFFFF), computed per WCAG 2.1:
+     ink 14.7:1 | ink-muted 7.6:1 | primary 6.7:1 | success 5.0:1 |
+     warning 5.0:1 | danger 6.5:1 | info 5.4:1 | white-on-primary 6.7:1 */
+  --color-ink: #1F2937;
+  --color-ink-muted: #4B5563;
+  --color-surface: #FFFFFF;
+  --color-surface-sunken: #F3F4F6;
+  --color-surface-raised: #FFFFFF;
+  --color-surface-hover: #F9FAFB;
+  --color-border: #D1D5DB;
+  --color-primary: #1D4ED8; /* SINGLE accent — CTAs only (Von Restorff) */
+  --color-primary-hover: #1E40AF;
+  --color-primary-active: #1E3A8A; /* pressed state — darker than hover */
+  --color-primary-disabled: #93C5FD; /* disabled bg only — WCAG exempts inactive controls; pair with cursor: not-allowed */
+  --color-primary-contrast: #FFFFFF;
+  --color-success: #15803D;
+  --color-warning: #B45309; /* at --text-sm use with icon + text, never color alone (SC 1.4.1) */
+  --color-danger: #B91C1C;
+  --color-info: #0E7490;
+  --color-disabled: #9CA3AF; /* ~2.5:1 — informational; pair with lock icon or italic (SC 1.4.1) */
+  --color-disabled-border: #E5E7EB;
+  --color-skeleton: #E5E7EB;
+
+  /* Accounting semantics — never color-only: paired with parentheses + aria-label in NumericCell */
+  --color-negative: #B91C1C;
+  --color-positive: #15803D;
+
+  /* Color-blind-safe chart palette (Okabe-Ito, 8 slots) */
+  --chart-1: #0072B2;
+  --chart-2: #E69F00;
+  --chart-3: #009E73;
+  --chart-4: #CC79A7;
+  --chart-5: #56B4E9;
+  --chart-6: #D55E00;
+  --chart-7: #F0E442; /* ~1.4:1 on white — fill only, never text/line on light surfaces; use on --color-surface-sunken or with a pattern overlay */
+  --chart-8: #000000;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 9999px;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+
+  /* Motion — animate ONLY transform/opacity; enter eases out, exit eases in */
+  --transition-fast: 150ms ease-out;
+  --transition-base: 200ms ease-out;
+  --transition-slow: 300ms ease-out;
+  --transition-exit: 150ms ease-in; /* modal close, dropdown dismissal */
+
+  /* Layering — dropdown (200) > sticky-header (110) so menus escape sticky headers;
+     toast (400) > modal (300) so peak-end confirmations outlive the closing dialog;
+     live (900) above all so announced updates are never occluded */
+  --z-nav: 100;
+  --z-sticky-header: 110;
+  --z-dropdown: 200;
+  --z-modal: 300;
+  --z-toast: 400;
+  --z-live: 900;
+
+  --touch-target: 44px;
+  /* Two-layer ring: surface separator + opaque primary guarantees >=3:1
+     against any adjacent background (SC 2.4.7 / Focus Appearance) */
+  --focus-ring: 0 0 0 2px var(--color-surface), 0 0 0 5px var(--color-primary);
+  --table-header-height: 44px;
+  --table-row-height: 36px;
+  --content-max-width: 1280px;
+  --line-length: 65ch;
+}

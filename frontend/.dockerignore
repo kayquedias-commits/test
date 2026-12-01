@@ -1,0 +1,42 @@
+# Dependencies — force a clean, lockfile-only `npm ci` inside the builder stage.
+# A host node_modules/ is built for the developer's OS/arch and contains
+# devDependencies; COPYing it would shadow the in-container install.
+node_modules/
+
+# Build & test outputs — the runtime stage copies /app/dist from the BUILDER
+# stage filesystem, never from this context, so ignoring local dist/ is safe
+# and prevents stale host bundles from shadowing the container build.
+dist/
+coverage/
+.vitest/
+*.test.tsx
+
+# Local environment overrides — Vite inlines VITE_* values into the immutable
+# static bundle at build time; post-build removal is impossible. .env.example
+# stays in context by design: Vite never reads/inlines it and the runtime
+# stage never COPYs it.
+.env
+.env.local
+.env.*.local
+.env.production.local
+.env.development
+.env.development.local
+.env.test
+.env.test.local
+.env.staging
+.env.staging.local
+
+# Tooling caches & VCS — host-path-keyed caches cause nondeterministic builds;
+# .git leaks commit history/metadata and bloats the context.
+.git/
+.eslintcache
+.vite/
+tsconfig.tsbuildinfo
+*.tsbuildinfo
+
+# Docs & build metadata — no runtime consumer; keeps the build recipe and
+# exclusion strategy out of the shipped image.
+README*.md
+*.md
+Dockerfile
+.dockerignore
